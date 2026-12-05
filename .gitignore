@@ -5,6 +5,8 @@
 !/README.md
 !/pipeline.py
 !/transcribe.py
+!/ui.py
+!/ui.html
 !/.claude/
 /.claude/*
 !/.claude/skills/

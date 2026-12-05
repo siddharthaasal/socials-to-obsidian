@@ -1,9 +1,12 @@
-"""Turn the Instagram posts saved in a DM export into Obsidian notes.
+"""Turn the Instagram posts saved from the iPhone share sheet or a DM export into Obsidian notes.
 
 Stages. Each stage picks up the posts the previous one finished, so any stage can be
 re-run, interrupted, or limited to a few posts:
 
   ingest      export JSON -> data/manifest.sqlite (one row per post, deduped by shortcode)
+  inbox       same, for the Instagram links the iPhone share-sheet shortcut appends to
+              iCloud Drive/Shortcuts/notes-inbox.txt; other links (YouTube, Substack,
+              web) wait there until they get a handler
   download    gallery-dl, yt-dlp as fallback -> data/media/<id>/
   transcribe  whisper for videos -> data/transcripts/<id>.txt
               video frames + resized images -> data/visuals/<id>/
@@ -12,17 +15,28 @@ re-run, interrupted, or limited to a few posts:
               data/claude/<id>.json (see .claude/skills/enrich-notes/)
   collect     validates data/claude/<id>.json; posts with nothing worth keeping
               are marked "skipped"
-  render      data/claude/<id>.json -> notes/<Title>.md (only notes not written yet)
+  render      data/claude/<id>.json -> the vault (03_Resources/Saved in ~/99_Vault):
+              Notes/<Title>.md, one Items/<Name>.md per film, book, place... to get
+              through, the Bases views in Views/ and Home.md. Create-only: notes,
+              items and views already there are never rewritten
+  upgrade     packets for Claude to sort notes from the first format (type and tags,
+              rendered to notes/) into family, topics and items; then collect and
+              render put them in the vault (see .claude/skills/upgrade-notes/)
+  topics      new topics Claude proposed, to approve into the vocabulary or reject
   merge       fold duplicate notes into one: the kept note lists every source
 
 Usage:
   .venv/bin/python pipeline.py ingest [export.json ...]
+  .venv/bin/python pipeline.py inbox
   .venv/bin/python pipeline.py download [--limit N]
   .venv/bin/python pipeline.py transcribe [--limit N]
   .venv/bin/python pipeline.py queue [--limit N]      # prints the post ids waiting for Claude
   .venv/bin/python pipeline.py collect
   .venv/bin/python pipeline.py render [--force]
-  .venv/bin/python pipeline.py all [--limit N]         # everything except the Claude step
+  .venv/bin/python pipeline.py upgrade [--limit N]    # prints the note ids to upgrade
+  .venv/bin/python pipeline.py topics [--approve T ...] [--reject T ...]
+  .venv/bin/python pipeline.py all [--limit N]         # everything except the Claude step;
+                                                       # reads both the export and the inbox
   .venv/bin/python pipeline.py status [-v]
   .venv/bin/python pipeline.py retry          # give failed posts another 3 attempts
   .venv/bin/python pipeline.py merge KEEP DUP [DUP ...]   # after writing the merged
@@ -33,6 +47,7 @@ Instagram cookies come from data/cookies.txt when it exists, otherwise straight 
 
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -40,6 +55,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -51,9 +67,22 @@ TRANSCRIPTS = DATA / "transcripts"
 VISUALS = DATA / "visuals"
 CLAUDE = DATA / "claude"
 PACKETS = DATA / "packets"
-NOTES = ROOT / "notes"
+VAULT = Path(os.environ.get("NOTES_VAULT", Path.home() / "99_Vault"))  # the Obsidian vault
+SAVED = VAULT / "03_Resources" / "Saved"  # everything the pipeline writes into it
+NOTES = SAVED / "Notes"
+ITEMS = SAVED / "Items"  # one note per thing to get through: a film, a book, a place
+VIEWS = SAVED / "Views"  # Obsidian Bases
+IDEAS = SAVED / "Ideas to revisit.md"  # the one file the pipeline rewrites
+OLD_NOTES = ROOT / "notes"  # notes in the first format, from before the vault
+OLD_CLAUDE = DATA / "claude-v1"  # their first-format JSON, kept when they're upgraded
+UPGRADES = PACKETS / "upgrade"
+SORTED = CLAUDE / "upgrade"  # Claude's sorting fields for each note being upgraded
+TOPICS = ROOT / ".claude" / "skills" / "enrich-notes" / "topics.md"
+REJECTED_TOPICS = DATA / "topics-rejected.txt"
 COOKIES = DATA / "cookies.txt"
 DEFAULT_EXPORT = ROOT / "export-dump" / "messages-to-work-on.json"
+# iCloud Drive/Shortcuts/notes-inbox.txt, written by the "Save to Inbox" shortcut on the phone
+INBOX = Path.home() / "Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/notes-inbox.txt"
 
 BROWSER = "brave"
 GALLERY_DL = str(Path(sys.executable).parent / "gallery-dl")
@@ -71,16 +100,26 @@ MAX_VISUALS = 40  # per post; multi-video carousels reach ~33 frames
 
 STAGES = ["ingested", "downloaded", "transcribed", "enriched", "skipped", "merged"]
 LINK = re.compile(r"instagram\.com/(?:[\w.]+/)?(p|reels?|tv)/([\w-]+)")
-
-TYPES = [
-    "recipe", "food-and-places", "travel", "books", "film-and-tv", "music",
-    "philosophy", "psychology", "self-improvement", "productivity", "career", "money",
-    "tech", "science", "history", "health", "fitness", "relationships",
-    "design-and-art", "language-and-writing", "shopping", "home-and-diy", "other",
-]  # fmt: skip
+URL = re.compile(r"https?://\S+")
+SHORT_DATE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{2,4}),?\s+(\d{1,2}):(\d{2})")
+SOURCES = [  # what an inbox link is; only instagram has a handler so far
+    ("instagram", LINK),
+    ("youtube", re.compile(r"//(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/")),
+    ("substack", re.compile(r"//(?:[\w-]+\.)?substack\.com/")),
+]
 
 # keep in sync with .claude/skills/enrich-notes/note-guide.md
-NOTE_FIELDS = {"useful": bool, "reason": str, "title": str, "type": str, "tags": list, "links": list, "content": str}
+FAMILIES = ["queue", "toolkit", "idea"]
+CONTEXTS = ["workout", "kitchen", "camera", "editing", "design", "coding", "work", "journaling",
+            "routine", "money", "home", "style", "grooming", "travel", "social"]  # fmt: skip
+ACTIONS = ["watch", "read", "listen", "visit", "buy", "try"]
+NOTE_FIELDS = {"useful": bool, "reason": str, "title": str, "family": str, "context": str, "topics": list,
+               "new_topics": list, "links": list, "items": list, "content": str}  # fmt: skip
+ITEM_FIELDS = ["action", "kind", "name", "by", "why", "where", "city"]
+SORT_FIELDS = ["family", "context", "topics", "new_topics", "items"]  # what an upgrade adds
+TOPIC = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# what the views list, in order: (file name, action)
+LISTS = [("Watch", "watch"), ("Read", "read"), ("Listen", "listen"), ("Visit", "visit"), ("Buy", "buy"), ("Try", "try")]
 
 
 # --- manifest -----------------------------------------------------------------------
@@ -101,13 +140,30 @@ def connect() -> sqlite3.Connection:
             attempts INTEGER NOT NULL DEFAULT 0,  -- failed attempts at the next stage
             error TEXT,                  -- last failure
             reason TEXT,                 -- why Claude skipped it
-            note TEXT,                   -- file name in notes/
-            merged_into TEXT             -- id of the note this duplicate was folded into
+            note TEXT,                   -- file name in the vault's Notes/ (notes/ for version 1)
+            merged_into TEXT,            -- id of the note this duplicate was folded into
+            version INTEGER NOT NULL DEFAULT 1  -- 1: first-format JSON in notes/; 2: current, in the vault
         )"""
     )
-    if "merged_into" not in {r["name"] for r in db.execute("PRAGMA table_info(posts)")}:
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(posts)")}
+    if "merged_into" not in cols:
         db.execute("ALTER TABLE posts ADD COLUMN merged_into TEXT")
+    if "version" not in cols:
+        db.execute("ALTER TABLE posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
     return db
+
+
+def note_json(pid: str) -> dict:
+    try:
+        return json.loads((CLAUDE / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def note_path(post) -> Path | None:
+    if not post["note"]:
+        return None
+    return (NOTES if post["version"] == 2 else OLD_NOTES) / post["note"]
 
 
 def pending(db, stage: str, limit: int | None) -> list[sqlite3.Row]:
@@ -142,9 +198,17 @@ def fix_mojibake(s: str) -> str:
         return s
 
 
+def add_post(db, kind: str, pid: str, saved: str, share_text: str = "") -> None:
+    db.execute(
+        """INSERT INTO posts (id, url, saved_at, share_text) VALUES (?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET saved_at = min(saved_at, excluded.saved_at)""",
+        (pid, f"https://www.instagram.com/{'p' if kind == 'p' else 'reel'}/{pid}/", saved, share_text),
+    )
+
+
 def ingest(db, paths: list[Path]) -> None:
-    known = {r["id"] for r in db.execute("SELECT id FROM posts")}
-    added = links = other = 0
+    before = db.execute("SELECT count(*) FROM posts").fetchone()[0]
+    links = other = 0
     for path in paths:
         for msg in json.loads(path.read_text())["messages"]:
             share = msg.get("share") or {}
@@ -153,20 +217,81 @@ def ingest(db, paths: list[Path]) -> None:
                 other += 1
                 continue
             links += 1
-            kind = "p" if m.group(1) == "p" else "reel"
-            pid = m.group(2)
             saved = datetime.fromtimestamp(msg["timestamp_ms"] / 1000).isoformat(timespec="seconds")
-            db.execute(
-                """INSERT INTO posts (id, url, saved_at, share_text) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET saved_at = min(saved_at, excluded.saved_at)""",
-                (pid, f"https://www.instagram.com/{kind}/{pid}/", saved,
-                 fix_mojibake(share.get("share_text") or "")),
-            )  # fmt: skip
-            if pid not in known:
-                known.add(pid)
-                added += 1
+            add_post(db, m.group(1), m.group(2), saved, fix_mojibake(share.get("share_text") or ""))
     db.commit()
+    added = db.execute("SELECT count(*) FROM posts").fetchone()[0] - before
     print(f"Ingest: {links} post links, {added} new posts, {other} messages without a post link.")
+
+
+def inbox_links() -> list[tuple[str, str]]:
+    """(saved_at, url) for every link the "Save to Inbox" shortcut appended, one
+    "<date> <url>" per line. Lines without a date get the file's mtime.
+    """
+    if not INBOX.exists():
+        return []
+    fallback = datetime.fromtimestamp(INBOX.stat().st_mtime).isoformat(timespec="seconds")
+    links = []
+    for line in INBOX.read_text().splitlines():
+        saved = line_date(line) or fallback
+        links += [(saved, url) for url in URL.findall(line)]
+    return links
+
+
+def line_date(line: str) -> str | None:
+    """The shortcut writes either ISO 8601 or the phone's short format, "05/12/26, 02:31"
+    (day first, as the phone's region is set)."""
+    if m := SHORT_DATE.match(line):
+        d, mo, y, h, mi = map(int, m.groups())
+        try:
+            return datetime(y + 2000 if y < 100 else y, mo, d, h, mi).isoformat(timespec="seconds")
+        except ValueError:
+            return None
+    try:
+        dt = datetime.fromisoformat(line.split(maxsplit=1)[0])
+    except (IndexError, ValueError):
+        return None
+    return (dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt).isoformat(timespec="seconds")
+
+
+def source(url: str) -> str:
+    return next((name for name, pattern in SOURCES if pattern.search(url)), "web")
+
+
+def unhandled() -> Counter:
+    """Inbox links no stage handles yet, per source. They stay in the inbox, so a
+    handler added later picks them up from there."""
+    try:
+        inbox_links()
+    except OSError:
+        return Counter()
+    return Counter(source(url) for url in {url for _, url in inbox_links()} if source(url) != "instagram")
+
+
+def ingest_inbox(db) -> None:
+    """The inbox is never emptied: posts are deduped by shortcode, nothing is lost if
+    the phone appends while iCloud is syncing, and links for sources without a
+    handler wait there until one exists.
+    """
+    if not INBOX.exists():
+        print("Inbox: nothing shared from the phone yet.")
+        return
+    try:
+        saved_links = inbox_links()
+    except OSError as e:
+        print(f"Inbox: can't read it ({e.strerror}). Give the app running this access to iCloud Drive (see README).")
+        return
+    before = db.execute("SELECT count(*) FROM posts").fetchone()[0]
+    links = 0
+    for saved, url in saved_links:
+        if m := LINK.search(url):
+            links += 1
+            add_post(db, m.group(1), m.group(2), saved)
+    db.commit()
+    added = db.execute("SELECT count(*) FROM posts").fetchone()[0] - before
+    print(f"Inbox: {links} Instagram links, {added} new posts.")
+    if waiting := unhandled():
+        print("  waiting for a handler: " + ", ".join(f"{n} {name}" for name, n in waiting.most_common()))
 
 
 # --- download -----------------------------------------------------------------------
@@ -350,46 +475,167 @@ def queue(db, limit: int | None) -> None:
         print(post["id"])
 
 
-def validate(data) -> str | None:
+def validate(data, topics: set[str] | None = None) -> str | None:
+    """`topics`: the vocabulary, when the caller already read it."""
     if not isinstance(data, dict) or set(data) != set(NOTE_FIELDS):
         return f"fields must be exactly {sorted(NOTE_FIELDS)}"
     for key, kind in NOTE_FIELDS.items():
         if not isinstance(data[key], kind):
             return f"{key} must be {kind.__name__}"
-    if not all(isinstance(x, str) for x in data["tags"] + data["links"]):
-        return "tags and links must be lists of strings"
-    if data["type"] not in TYPES:
-        return f"type {data['type']!r} is not one of the allowed types"
-    if data["useful"] and not (data["title"].strip() and data["content"].strip()):
+    if not all(isinstance(x, str) for x in data["topics"] + data["new_topics"] + data["links"]):
+        return "topics, new_topics and links must be lists of strings"
+    if not data["useful"]:
+        return None if data["reason"].strip() else "skipped posts need a reason"
+    if not (data["title"].strip() and data["content"].strip()):
         return "useful notes need a title and content"
-    if not data["useful"] and not data["reason"].strip():
-        return "skipped posts need a reason"
+    if data["family"] not in FAMILIES:
+        return f"family must be one of {FAMILIES}"
+    if data["context"] not in (CONTEXTS if data["family"] == "toolkit" else [""]):
+        return f"context must be one of {CONTEXTS} for toolkit notes, and empty otherwise"
+    if not 1 <= len(data["topics"]) <= 4:
+        return "a note needs 1 to 4 topics"
+    known, rejected = set(vocabulary()) if topics is None else topics, rejected_topics()
+    for t in data["topics"]:
+        if t in rejected:
+            return f"topic {t!r} was rejected; pick one from topics.md"
+        if t not in known and t not in data["new_topics"]:
+            return f"topic {t!r} is not in topics.md; if it's a new one, list it in new_topics too"
+    for t in data["new_topics"]:
+        if t not in data["topics"] or t in known or not TOPIC.fullmatch(t):
+            return f"new topic {t!r} must be lowercase and hyphenated, also in topics, and not in topics.md"
+    for item in data["items"]:
+        if not (isinstance(item, dict) and set(item) == set(ITEM_FIELDS) and all(isinstance(v, str) for v in item.values())):
+            return f"each item needs exactly {ITEM_FIELDS}, all strings"
+        if item["action"] not in ACTIONS:
+            return f"item action must be one of {ACTIONS}"
+        if not (item["name"].strip() and item["why"].strip()):
+            return "items need a name and a why"
+    if data["family"] == "queue" and not data["items"]:
+        return "queue notes need at least one item"
     return None
 
 
 def collect(db, quiet: bool = False) -> None:
-    counts = {"enriched": 0, "skipped": 0, "invalid": 0}
-    for post in pending(db, "transcribed", None):
-        path = CLAUDE / f"{post['id']}.json"
+    """New notes from `queue`, and first-format notes Claude has upgraded (see `upgrade`)."""
+    counts = {"enriched": 0, "skipped": 0, "upgraded": 0, "invalid": 0}
+    topics = set(vocabulary())
+    upgrades = [p for p in db.execute("SELECT * FROM posts WHERE stage = 'enriched' AND version = 1")
+                if (OLD_CLAUDE / f"{p['id']}.json").exists()]  # fmt: skip
+    for post in pending(db, "transcribed", None) + upgrades:
+        upgrade = post["stage"] == "enriched"
+        path = (SORTED if upgrade else CLAUDE) / f"{post['id']}.json"
         if not path.exists():
             continue
         try:
             data = json.loads(path.read_text())
-            problem = validate(data)
         except json.JSONDecodeError as e:
-            problem = f"invalid JSON: {e}"
+            data, problem = None, f"invalid JSON: {e}"
+        else:
+            if upgrade and isinstance(data, dict) and set(data) == set(SORT_FIELDS):
+                # the note's text stays as it was; only the sorting is new
+                old = json.loads((OLD_CLAUDE / f"{post['id']}.json").read_text())
+                data = {**{k: v for k, v in old.items() if k not in ("type", "tags")}, **data}
+            elif upgrade:
+                data = None
+            problem = validate(data, topics) if data else f"fields must be exactly {SORT_FIELDS}"
         if problem:
             counts["invalid"] += 1
             fail(db, post["id"], f"{path.name}: {problem}")
             print(f"  {post['id']}: {problem}")
+        elif upgrade:
+            (CLAUDE / f"{post['id']}.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            counts["upgraded"] += 1
+            advance(db, post["id"], "enriched", version=2, note=None)  # render writes it into the vault
         elif data["useful"]:
             counts["enriched"] += 1
-            advance(db, post["id"], "enriched", reason=None)
+            advance(db, post["id"], "enriched", reason=None, version=2)
         else:
             counts["skipped"] += 1
-            advance(db, post["id"], "skipped", reason=data["reason"])
+            advance(db, post["id"], "skipped", reason=data["reason"], version=2)
     if not quiet or any(counts.values()):
-        print(f"Collect: {counts['enriched']} note(s), {counts['skipped']} skipped, {counts['invalid']} invalid.")
+        print(f"Collect: {counts['enriched']} note(s), {counts['skipped']} skipped, "
+              f"{counts['upgraded']} upgraded, {counts['invalid']} invalid.")  # fmt: skip
+
+
+def waiting_for_upgrade(db) -> list[sqlite3.Row]:
+    return db.execute("SELECT * FROM posts WHERE stage = 'enriched' AND version = 1 ORDER BY saved_at DESC").fetchall()
+
+
+def upgrade(db, limit: int | None) -> None:
+    """One packet per first-format note: Claude writes only its family, context, topics and
+    items to data/claude/upgrade/<id>.json, and `collect` adds them to the note as it is.
+    The old JSON is kept in data/claude-v1/."""
+    collect(db, quiet=True)
+    todo = waiting_for_upgrade(db)
+    todo = todo[:limit] if limit else todo
+    for d in (OLD_CLAUDE, UPGRADES, SORTED):
+        d.mkdir(parents=True, exist_ok=True)
+    for post in todo:
+        pid = post["id"]
+        old = OLD_CLAUDE / f"{pid}.json"
+        if not old.exists():
+            shutil.copy2(CLAUDE / f"{pid}.json", old)
+        lines = [
+            f"# {pid}",
+            "",
+            f"Post: {post['url']}",
+            f"Result file: {SORTED / f'{pid}.json'}",
+            "",
+            "## Current note",
+            "",
+            "````json",  # four backticks: the content may hold code blocks
+            json.dumps(json.loads(old.read_text()), ensure_ascii=False, indent=2),
+            "````",
+        ]
+        (UPGRADES / f"{pid}.md").write_text("\n".join(lines) + "\n")
+    print(f"{len(todo)} note(s) to upgrade. Packets in data/packets/upgrade/:")
+    for post in todo:
+        print(post["id"])
+
+
+# --- topics -------------------------------------------------------------------------
+
+
+def vocabulary() -> list[str]:
+    return re.findall(r"^- ([a-z0-9-]+):", TOPICS.read_text(), re.M)
+
+
+def rejected_topics() -> set[str]:
+    return set(REJECTED_TOPICS.read_text().split()) if REJECTED_TOPICS.exists() else set()
+
+
+def proposed_topics(db) -> Counter:
+    """Topics Claude proposed that are neither in the vocabulary nor rejected, by note count."""
+    known = set(vocabulary()) | rejected_topics()
+    counts = Counter()
+    for (pid,) in db.execute("SELECT id FROM posts WHERE stage = 'enriched' AND version = 2"):
+        counts.update(t for t in note_json(pid).get("new_topics", []) if t not in known)
+    return counts
+
+
+def approve_topics(names: list[str]) -> None:
+    text = TOPICS.read_text().rstrip("\n") + "\n"
+    if "\n## Approved proposals\n" not in text:
+        text += "\n## Approved proposals\n"
+    known = set(vocabulary())
+    text += "".join(f"- {t}: proposed by Claude, approved\n" for t in names if t not in known)
+    TOPICS.write_text(text)
+
+
+def reject_topics(names: list[str]) -> None:
+    """Rendered notes keep a rejected topic; notes rendered from now on drop it."""
+    REJECTED_TOPICS.write_text("".join(f"{t}\n" for t in sorted(rejected_topics() | set(names))))
+
+
+def topics_cmd(db, approve: list[str], reject: list[str]) -> None:
+    if approve:
+        approve_topics(approve)
+    if reject:
+        reject_topics(reject)
+    proposed = proposed_topics(db)
+    print(f"{len(vocabulary())} topics in the vocabulary, {len(proposed)} proposed:")
+    for t, n in proposed.most_common():
+        print(f"  {t:<28} {n} note(s)")
 
 
 # --- render -------------------------------------------------------------------------
@@ -401,49 +647,215 @@ def clean_name(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip(" .")[:100]
 
 
-def note_markdown(post, data: dict, also: list[str] = ()) -> str:
-    """`also`: source URLs of duplicate posts merged into this one."""
-    tags = [re.sub(r"[^a-z0-9-]+", "-", t.lower()).strip("-") for t in data["tags"]]
+def vault_link(path: Path, label: str = "") -> str:
+    """By full path, so an item called "Hyperfocus" can't resolve to another note of that name."""
+    target = path.relative_to(VAULT).as_posix().removesuffix(".md")  # a .base keeps its extension
+    return f"[[{target}|{label}]]" if label else f"[[{target}]]"
+
+
+def folder(path: Path) -> str:
+    return path.relative_to(VAULT).as_posix()
+
+
+def note_markdown(post, data: dict, also: list[str] = (), items: list[str] = ()) -> str:
+    """`also`: source URLs of duplicate posts merged into this one; `items`: links to its items."""
+    rejected = rejected_topics()
     sources = [post["url"], *also]
     lines = [
         "---",
+        f"family: {data['family']}",
+        *([f"context: {data['context']}"] if data["context"] else []),
+        f"topics: [{', '.join(t for t in data['topics'] if t not in rejected)}]",
         f"source: {post['url']}" if not also else "source:\n" + "\n".join(f"  - {u}" for u in sources),
         f"saved: {post['saved_at'][:10]}",
-        f"type: {data['type']}",
-        f"tags: [{', '.join(t for t in tags if t)}]",
         "---",
         "",
         f"# {data['title']}",
         "",
         data["content"].strip(),
     ]
-    links = [name for name in map(clean_name, data["links"]) if name]
+    if items:
+        lines += ["", "To do: " + " · ".join(items)]
+    things = {clean_name(item["name"]).lower() for item in data["items"]}  # already linked under To do
+    links = [name for name in map(clean_name, data["links"]) if name and name.lower() not in things]
     if links:
         lines += ["", "Related: " + " · ".join(f"[[{name}]]" for name in links)]
     return "\n".join(lines) + "\n"
 
 
+def item_action(path: Path) -> str:
+    m = re.search(r"^action: \"?(\w+)", path.read_text(), re.M)
+    return m.group(1) if m else ""
+
+
+def write_items(post, data: dict, note: Path) -> tuple[list[str], int]:
+    """Links to the note's items, and how many were new. Create-only: an item that exists
+    is linked, never rewritten, so its status and anything written in it stay. The same
+    name with another action (Dune the book, Dune the film) gets its kind added."""
+    links, new = [], 0
+    for item in data["items"]:
+        base = clean_name(item["name"]) or "Untitled"
+        name, n = base, 1
+        while (ITEMS / f"{name}.md").exists() and item_action(ITEMS / f"{name}.md") != item["action"]:
+            n += 1
+            name = f"{base} ({item['kind'] or item['action']})" if n == 2 else f"{base} ({n})"
+        path = ITEMS / f"{name}.md"
+        if not path.exists():
+            fields = {"action": item["action"], "kind": item["kind"], "status": "to-do",
+                      **{k: item[k] for k in ("by", "why", "where", "city")}}  # fmt: skip
+            lines = ["---"]  # the words people type stay quoted: a "why" may hold a colon
+            lines += [f"{k}: {v if k in ('action', 'kind', 'status') and TOPIC.fullmatch(v) else json.dumps(v, ensure_ascii=False)}"
+                      for k, v in fields.items() if v.strip()]  # fmt: skip
+            lines += [f"from: {json.dumps(vault_link(note, data['title']), ensure_ascii=False)}",
+                      f"saved: {post['saved_at'][:10]}", "---", ""]  # fmt: skip
+            path.write_text("\n".join(lines))
+            new += 1
+        links.append(vault_link(path, name))
+    return links, new
+
+
+def list_base(action: str) -> str:
+    by_city = action == "visit"
+    cols = ["file.name", "kind", *(["note.city"] if by_city else []), "why", "by", "where"]
+    lines = [
+        "filters:",
+        "  and:",
+        f"    - file.inFolder(\"{folder(ITEMS)}\")",
+        f"    - 'action == \"{action}\"'",
+        "views:",
+        "  - type: table",
+        "    name: To do",
+        "    filters:",
+        "      and:",
+        "        - 'status == \"to-do\"'",
+        "    order:",
+        *(f"      - {c}" for c in cols),
+        "    sort:",
+        "      - property: note.saved",
+        "        direction: DESC",
+        *(["    groupBy:", "      property: note.city", "      direction: ASC"] if by_city else []),
+        "  - type: cards",
+        "    name: Cards",
+        "    filters:",
+        "      and:",
+        "        - 'status == \"to-do\"'",
+        "    order:",
+        *(f"      - {c}" for c in cols),
+        "  - type: table",
+        "    name: All",
+        "    order:",
+        *(f"      - {c}" for c in ["file.name", "status", *cols[1:], "from"]),
+        "    groupBy:",
+        "      property: note.status",
+        "      direction: DESC",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def notes_base(where: str, views: list[str]) -> str:
+    return "\n".join(["filters:", "  and:", f"    - file.inFolder(\"{folder(NOTES)}\")", f"    - '{where}'",
+                      "views:", *views]) + "\n"  # fmt: skip
+
+
+def write_views() -> None:
+    """Create-only, like notes and items: once a view exists it's the person's to change."""
+    bases = {f"{name}.base": list_base(action) for name, action in LISTS}
+    bases["To do.base"] = "\n".join([
+        "filters:", "  and:", f"    - file.inFolder(\"{folder(ITEMS)}\")", "    - 'status == \"to-do\"'",
+        "views:", "  - type: table", "    name: Everything to do",
+        "    order:", "      - file.name", "      - kind", "      - why", "      - city",
+        "    groupBy:", "      property: note.action", "      direction: ASC",
+    ]) + "\n"  # fmt: skip
+    bases["Toolkit.base"] = notes_base('family == "toolkit"', [
+        "  - type: table", "    name: By situation",
+        "    order:", "      - file.name", "      - topics",
+        "    groupBy:", "      property: note.context", "      direction: ASC",
+    ])  # fmt: skip
+    bases["Ideas.base"] = notes_base('family == "idea"', [
+        "  - type: table", "    name: Ideas",
+        "    order:", "      - file.name", "      - topics", "      - saved",
+        "    sort:", "      - property: note.saved", "        direction: DESC",
+    ])  # fmt: skip
+    bases["New.base"] = notes_base('file.ctime > now() - \"7d\"', [
+        "  - type: table", "    name: Last 7 days",
+        "    order:", "      - file.name", "      - family", "      - topics",
+        "    sort:", "      - property: file.ctime", "        direction: DESC",
+    ])  # fmt: skip
+    for name, text in bases.items():
+        if not (VIEWS / name).exists():
+            (VIEWS / name).write_text(text)
+    home = SAVED / "Home.md"
+    if not home.exists():
+        lists = " · ".join(vault_link(VIEWS / f"{name}.base", name) for name, _ in LISTS)
+        home.write_text("\n".join([
+            "# Saved",
+            "",
+            "Everything shared from the phone, sorted by what to do with it. The pipeline adds",
+            "notes and items here and never changes them afterwards: they're yours to edit.",
+            "",
+            "## To get through",
+            "",
+            lists,
+            "",
+            f"Everything at once: {vault_link(VIEWS / 'To do.base', 'To do')}. When you've done one, set its",
+            "`status` to `done` (or `dropped`) and it leaves the list.",
+            "",
+            "## Toolkit and ideas",
+            "",
+            f"{vault_link(VIEWS / 'Toolkit.base', 'Toolkit')}, by situation · {vault_link(VIEWS / 'Ideas.base', 'Ideas')}",
+            "",
+            "## Ideas to revisit",
+            "",
+            f"!{vault_link(IDEAS)}",
+            "",
+            "## New this week",
+            "",
+            f"!{vault_link(VIEWS / 'New.base')}",
+            "",
+        ]))  # fmt: skip
+
+
+def write_ideas(db) -> None:
+    rows = db.execute("SELECT id, note FROM posts WHERE stage = 'enriched' AND version = 2 AND note IS NOT NULL")
+    ideas = [r["note"] for r in rows if note_json(r["id"]).get("family") == "idea" and (NOTES / r["note"]).exists()]
+    picks = random.sample(ideas, min(3, len(ideas)))
+    IDEAS.write_text(
+        "Three ideas from your saved notes, picked again on every sweep. The pipeline rewrites\n"
+        "this note each time, so don't write in it.\n\n" + "\n\n".join(f"!{vault_link(NOTES / n)}" for n in picks) + "\n"
+    )
+
+
 def render(db, force: bool) -> None:
+    """New notes and their items into the vault. `--force` rewrites every note (not items),
+    losing edits made to them in Obsidian."""
     if force:
-        for (name,) in db.execute("SELECT note FROM posts WHERE note IS NOT NULL").fetchall():
+        for (name,) in db.execute("SELECT note FROM posts WHERE note IS NOT NULL AND version = 2").fetchall():
             (NOTES / name).unlink(missing_ok=True)
-        db.execute("UPDATE posts SET note = NULL")
-    NOTES.mkdir(exist_ok=True)
-    taken = {r["note"].lower() for r in db.execute("SELECT note FROM posts WHERE note IS NOT NULL")}
-    todo = db.execute("SELECT * FROM posts WHERE stage = 'enriched' AND note IS NULL ORDER BY saved_at").fetchall()
+        db.execute("UPDATE posts SET note = NULL WHERE version = 2")
+    for d in (NOTES, ITEMS, VIEWS):
+        d.mkdir(parents=True, exist_ok=True)
+    write_views()
+    taken = {r["note"].lower() for r in db.execute("SELECT note FROM posts WHERE note IS NOT NULL AND version = 2")}
+    todo = db.execute(
+        "SELECT * FROM posts WHERE stage = 'enriched' AND version = 2 AND note IS NULL ORDER BY saved_at"
+    ).fetchall()
+    new_items = 0
     for post in todo:
-        data = json.loads((CLAUDE / f"{post['id']}.json").read_text())
+        data = note_json(post["id"])
         base = clean_name(data["title"]) or post["id"]
         name, n = f"{base}.md", 2
         while name.lower() in taken or (NOTES / name).exists():
             name, n = f"{base} ({n}).md", n + 1
         taken.add(name.lower())
+        items, new = write_items(post, data, NOTES / name)
+        new_items += new
         also = [r["url"] for r in db.execute(
             "SELECT url FROM posts WHERE merged_into = ? ORDER BY saved_at", (post["id"],))]
-        (NOTES / name).write_text(note_markdown(post, data, also))
+        (NOTES / name).write_text(note_markdown(post, data, also, items))
         db.execute("UPDATE posts SET note = ? WHERE id = ?", (name, post["id"]))
     db.commit()
-    print(f"Render: {len(todo)} new note(s) in notes/.")
+    write_ideas(db)
+    print(f"Render: {len(todo)} new note(s) and {new_items} new item(s) in {SAVED}.")
 
 
 def merge(db, keep: str, dups: list[str]) -> None:
@@ -457,11 +869,11 @@ def merge(db, keep: str, dups: list[str]) -> None:
     if problem := validate(json.loads((CLAUDE / f"{keep}.json").read_text())):
         sys.exit(f"{keep}.json: {problem}")
     for pid in ids:
-        if rows[pid]["note"]:
-            (NOTES / rows[pid]["note"]).unlink(missing_ok=True)
+        if path := note_path(rows[pid]):
+            path.unlink(missing_ok=True)
     db.executemany("UPDATE posts SET stage = 'merged', merged_into = ?, note = NULL WHERE id = ?",
                    [(keep, d) for d in dups])  # fmt: skip
-    db.execute("UPDATE posts SET note = NULL WHERE id = ?", (keep,))
+    db.execute("UPDATE posts SET note = NULL, version = 2 WHERE id = ?", (keep,))
     db.commit()
     print(f"Merged {', '.join(dups)} into {keep}.")
     render(db, force=False)
@@ -478,6 +890,12 @@ def status(db, verbose: bool) -> None:
         print(f"  {stage:<12} {n}")
     notes = db.execute("SELECT count(*) FROM posts WHERE note IS NOT NULL").fetchone()[0]
     print(f"  notes        {notes}")
+    if waiting := unhandled():
+        print("\nInbox links waiting for a handler: " + ", ".join(f"{n} {name}" for name, n in waiting.most_common()))
+    if old := len(waiting_for_upgrade(db)):
+        print(f"\n{old} note(s) still in the first format: `upgrade` sorts them into the vault")
+    if proposed := proposed_topics(db):
+        print(f"\n{len(proposed)} proposed topic(s) to approve or reject: `topics`")
     failed = db.execute(
         "SELECT * FROM posts WHERE error IS NOT NULL ORDER BY stage, saved_at DESC"
     ).fetchall()
@@ -500,12 +918,16 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("ingest")
     p.add_argument("exports", nargs="*", type=Path, default=[DEFAULT_EXPORT])
-    for name in ("download", "transcribe", "queue", "all"):
+    for name in ("download", "transcribe", "queue", "upgrade", "all"):
         sub.add_parser(name).add_argument("--limit", type=int, help="process at most N posts, newest first")
+    sub.add_parser("inbox")
     sub.add_parser("collect")
     sub.add_parser("render").add_argument("--force", action="store_true", help="rewrite every note")
     sub.add_parser("status").add_argument("-v", "--verbose", action="store_true")
     sub.add_parser("retry")
+    p = sub.add_parser("topics")
+    p.add_argument("--approve", nargs="+", default=[], metavar="TOPIC")
+    p.add_argument("--reject", nargs="+", default=[], metavar="TOPIC")
     p = sub.add_parser("merge")
     p.add_argument("keep")
     p.add_argument("dups", nargs="+")
@@ -515,6 +937,8 @@ def main() -> None:
     match args.cmd:
         case "ingest":
             ingest(db, args.exports)
+        case "inbox":
+            ingest_inbox(db)
         case "download":
             download(db, args.limit)
         case "transcribe":
@@ -525,8 +949,14 @@ def main() -> None:
             collect(db)
         case "render":
             render(db, args.force)
+        case "upgrade":
+            upgrade(db, args.limit)
+        case "topics":
+            topics_cmd(db, args.approve, args.reject)
         case "all":
-            ingest(db, [DEFAULT_EXPORT])
+            if DEFAULT_EXPORT.exists():
+                ingest(db, [DEFAULT_EXPORT])
+            ingest_inbox(db)
             download(db, args.limit)
             transcribe(db, args.limit)
             collect(db)

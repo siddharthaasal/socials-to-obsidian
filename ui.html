@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notes Pipeline</title>
+<style>
+  :root {
+    --bg: #f6f6f3; --panel: #ffffff; --line: #e4e3de; --text: #1d1d1b; --muted: #74736d;
+    --accent: #2f6f5e; --accent-text: #ffffff; --accent-soft: #e3efe9;
+    --bad: #b3412e; --bad-soft: #f8e6e2; --warn: #9a6a12; --warn-soft: #f6eedb;
+    --code-bg: #1f2120; --code-text: #d9dcd6;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151615; --panel: #1d1e1d; --line: #2e302e; --text: #e8e8e4; --muted: #9a9b95;
+      --accent: #6fb7a0; --accent-text: #0f1a16; --accent-soft: #1f322b;
+      --bad: #e3826f; --bad-soft: #3a221d; --warn: #dcb062; --warn-soft: #362c18;
+      --code-bg: #0f100f; --code-text: #cfd3cc;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 28px 16px 60px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .sub b { color: var(--text); font-weight: 600; }
+  .sub .warn { color: var(--bad); }
+
+  .flow { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 20px 0; }
+  @media (max-width: 760px) { .flow { grid-template-columns: repeat(3, 1fr); } }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+          text-align: left; cursor: pointer; color: inherit; font: inherit; }
+  .stat:hover, .stat.on { border-color: var(--accent); }
+  .stat .n { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .l { color: var(--muted); font-size: 12px; }
+  .stat.bad .n { color: var(--bad); }
+  .stat.good .n { color: var(--accent); }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .actions label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; margin-right: 6px; }
+  input[type=number] { width: 64px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);
+                       background: var(--bg); color: var(--text); font: inherit; }
+  button.btn { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+               color: var(--text); font: inherit; font-weight: 550; cursor: pointer; }
+  button.btn:hover:not(:disabled) { border-color: var(--accent); }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button.btn.stop { color: var(--bad); }
+  button.btn:disabled { opacity: .45; cursor: default; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .error { color: var(--bad); font-size: 13px; margin-top: 8px; min-height: 0; }
+
+  .run { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+  .run-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .badge { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+  .badge.bad { background: var(--bad-soft); color: var(--bad); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .bar { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin: 10px 0 4px; }
+  .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  pre.log { background: var(--code-bg); color: var(--code-text); border-radius: 8px; padding: 10px 12px;
+            font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; max-height: 300px; overflow: auto;
+            white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
+  details.logbox { margin-top: 14px; }
+  details.logbox summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+
+  .tiles { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .tile { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px 8px 12px; min-width: 92px; }
+  .tile .n { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .tile .l { color: var(--muted); font-size: 12px; }
+  .tile.good .n { color: var(--accent); }
+  .tile.bad .n { color: var(--bad); }
+  .sec { margin-top: 16px; }
+  .sec h3 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 6px; }
+  .sec .list .row { padding: 8px 12px; }
+  .more { padding: 8px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .todo { display: grid; grid-template-columns: 64px 1fr; gap: 6px 12px; align-items: baseline; }
+  .todo .a { font-weight: 600; font-size: 13px; }
+  .chip { display: inline-block; font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line);
+          background: var(--bg); margin: 0 4px 4px 0; }
+  .next { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+          margin-top: 16px; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); }
+  .next.bad { background: var(--bad-soft); }
+
+  .tabs { display: flex; gap: 4px; margin: 24px 0 10px; flex-wrap: wrap; }
+  .tab { padding: 6px 12px; border-radius: 999px; border: 1px solid transparent; background: none; color: var(--muted);
+         font: inherit; cursor: pointer; }
+  .tab.on { background: var(--panel); border-color: var(--line); color: var(--text); font-weight: 600; }
+  .tab .c { font-variant-numeric: tabular-nums; opacity: .7; margin-left: 4px; }
+  .list { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .row { display: flex; gap: 12px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: baseline; }
+  .row:first-child { border-top: 0; }
+  .row .main { flex: 1; min-width: 0; }
+  .row .t { font-weight: 550; overflow-wrap: anywhere; }
+  .row .m { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .row .side { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .row.click { cursor: pointer; }
+  .row.click:hover { background: var(--bg); }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); margin-left: 6px; font-weight: 500; }
+  .pill.muted { background: var(--line); color: var(--muted); }
+  .row .acts { display: flex; gap: 6px; }
+  .row .acts .btn { padding: 4px 10px; font-size: 12px; }
+  .empty { padding: 28px; text-align: center; color: var(--muted); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text);
+           width: min(760px, calc(100vw - 32px)); max-height: 85vh; padding: 0; }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+  .dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .dlg-body { padding: 16px; overflow: auto; max-height: calc(85vh - 60px); white-space: pre-wrap; font-size: 14px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Notes pipeline</h1>
+    <div class="sub" id="sub"></div>
+  </header>
+
+  <div class="flow" id="flow"></div>
+
+  <section class="panel">
+    <div class="actions">
+      <label>Posts per run <input type="number" id="limit" min="1" value="20"></label>
+      <button class="btn primary" data-kind="both">Fetch and write notes</button>
+      <button class="btn" data-kind="fetch">Fetch and transcribe</button>
+      <button class="btn" data-kind="notes">Write notes</button>
+      <button class="btn" data-kind="upgrade" id="upgrade" hidden>Upgrade old notes</button>
+      <button class="btn" data-kind="retry">Retry failed</button>
+    </div>
+    <div class="hint">Fetch reads notes-inbox.txt, downloads and transcribes. Write notes runs <code>/enrich-notes</code> in a headless Claude Code session and puts the notes in your vault.</div>
+    <div class="hint" id="old-hint" hidden></div>
+    <div class="error" id="error"></div>
+    <div class="run" id="run" hidden></div>
+  </section>
+
+  <nav class="tabs" id="tabs"></nav>
+  <div class="list" id="list"></div>
+</main>
+
+<dialog id="dlg">
+  <div class="dlg-head">
+    <strong id="dlg-title"></strong>
+    <span>
+      <button class="btn" id="dlg-reveal">Show in Finder</button>
+      <button class="btn" onclick="dlg.close()">Close</button>
+    </span>
+  </div>
+  <div class="dlg-body" id="dlg-body"></div>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const dlg = $("dlg");
+let S = null, tab = "notes", openNote = null, followLog = true;
+let logOpen = null;  // null: open while a run is going, folded once it's done; true/false once you click it
+
+try { $("limit").value = localStorage.getItem("limit") || 20; } catch {}
+$("limit").addEventListener("change", () => { try { localStorage.setItem("limit", $("limit").value); } catch {} });
+
+function ago(ts) {
+  if (!ts) return "";
+  const s = Math.max(0, (S?.now ?? Date.now() / 1000) - ts);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+const day = iso => (iso || "").slice(0, 10);
+function dur(a, b) {
+  const s = Math.round(b - a);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+const TABS = [
+  ["notes", "Notes"],
+  ["ready", "Ready for Claude"],
+  ["queued", "Not fetched yet"],
+  ["failed", "Failed"],
+  ["skipped", "Skipped"],
+  ["other", "Other links"],
+  ["topics", "Proposed topics"],
+  ["runs", "Runs"],
+];
+
+function render() {
+  const c = S.counts, L = S.lists;
+  const usage = S.usage ? ` · Claude <b>${Math.round(S.usage.five_hour.utilization * 100)}%</b> of 5-hour limit, <b>${Math.round(S.usage.seven_day.utilization * 100)}%</b> weekly` : "";
+  const inbox = S.inbox_error ? `<span class="warn">${esc(S.inbox_error)}</span>`
+    : S.inbox_updated ? `notes-inbox.txt updated ${ago(S.inbox_updated)}` : "No notes-inbox.txt yet";
+  $("sub").innerHTML = inbox + usage;
+
+  const stats = [
+    ["queued", (c.ingested || 0) + (c.downloaded || 0), "Not fetched yet", ""],
+    ["ready", c.transcribed || 0, "Ready for Claude", ""],
+    ["notes", c.enriched || 0, "Notes", "good"],
+    ["skipped", c.skipped || 0, "Skipped", ""],
+    ["failed", L.failed.length, "Failed", L.failed.length ? "bad" : ""],
+    ["other", L.other.length, "Other links", ""],
+  ];
+  $("flow").innerHTML = stats.map(([k, n, l, cls]) =>
+    `<button class="stat ${cls} ${tab === k ? "on" : ""}" data-tab="${k}"><div class="n">${n}</div><div class="l">${l}</div></button>`).join("");
+
+  renderRun();
+  const counts = { notes: c.enriched || 0, ready: L.ready.length, queued: L.queued.length, failed: L.failed.length,
+                   skipped: L.skipped.length, other: L.other.length, topics: L.topics.length, runs: S.runs.length };
+  $("upgrade").hidden = !S.old;
+  $("old-hint").hidden = !S.old;
+  $("old-hint").innerHTML = `<b>${S.old}</b> notes are still in the first format, outside your vault. Upgrade old notes sorts them into family, topics and items (text only, so it's light on Claude usage) and puts them in the vault.`;
+  $("tabs").innerHTML = TABS.map(([k, l]) =>
+    `<button class="tab ${tab === k ? "on" : ""}" data-tab="${k}">${l}<span class="c">${counts[k]}</span></button>`).join("");
+  renderList();
+}
+
+function renderRun() {
+  const j = S.job, el = $("run");
+  const running = !!j?.running;
+  document.querySelectorAll("[data-kind]").forEach(b => b.disabled = running);
+  if (!j) { el.hidden = true; return; }
+  el.hidden = false;
+  const status = running ? ["Running", ""] : j.stopped ? ["Stopped", "warn"] : j.code ? ["Failed", "bad"] : ["Done", ""];
+  const p = j.progress;
+  const pct = p && p.total ? Math.round(100 * p.done / p.total) : 0;
+  const pre = el.querySelector("pre");
+  const atBottom = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+  el.innerHTML = `
+    <div class="run-head">
+      <div><strong>${esc(j.label)}</strong>${j.limit ? ` <span class="sub">· up to ${j.limit} posts</span>` : ""}
+        <span class="badge ${status[1]}">${status[0]}</span>
+        <span class="sub"> · ${dur(j.started, j.ended ?? S.now)}</span></div>
+      <div>${running ? `<button class="btn stop" id="stop">Stop</button>` : `<a href="/api/log?name=${encodeURIComponent(j.log)}" target="_blank">Full log</a>`}</div>
+    </div>
+    ${p && running ? `<div class="bar"><div style="width:${pct}%"></div></div>
+           <div class="sub">${esc(p.what)}: ${p.done} of ${p.total}</div>` : ""}
+    ${outcomeHtml(j)}
+    ${j.lines.length ? `<details class="logbox" ${logOpen ?? running ? "open" : ""}><summary>Log</summary>
+      <pre class="log">${esc(j.lines.join("\n"))}</pre></details>` : ""}`;
+  const np = el.querySelector("pre");
+  if (np && (atBottom || followLog)) { np.scrollTop = np.scrollHeight; followLog = false; }
+  const stop = $("stop");
+  if (stop) stop.onclick = () => post("/api/stop", {});
+}
+
+const ACTIONS = { watch: "Watch", read: "Read", listen: "Listen", visit: "Visit", buy: "Buy", try: "Try", other: "Other" };
+const count = (n, one, many) => `${n} ${n === 1 ? one : many ?? one + "s"}`;
+const percent = x => `${Math.round(x * 100)}%`;
+
+function noteRows(notes, max = 8) {
+  const rows = notes.slice(0, max).map(n =>
+    `<div class="row click" data-note="${esc(n.id)}"><div class="main"><div class="t">${esc(n.title)}
+       <span class="pill">${esc(n.family)}${n.context ? ` · ${esc(n.context)}` : ""}</span>${n.items ? `<span class="pill">${n.items} to do</span>` : ""}</div></div></div>`);
+  const rest = notes.length - max;
+  return `<div class="list">${rows.join("")}${rest > 0 ? `<div class="more">and ${rest} more in the <a href="#" data-tab="notes">Notes</a> tab</div>` : ""}</div>`;
+}
+
+// What the run did, worked out from the manifest and the vault before and after it.
+function outcomeHtml(j) {
+  const o = j.outcome;
+  if (!o) return "";
+  const running = j.running, c = S.counts;
+  const todos = Object.entries(o.items), nTodos = todos.reduce((a, [, v]) => a + v.length, 0);
+  const tiles = [
+    [o.fetched, "fetched", "fetched", ""],
+    [o.notes.length, "note written", "notes written", "good"],
+    [o.upgraded.length, "note upgraded", "notes upgraded", "good"],
+    [nTodos, "new to-do", "new to-dos", "good"],
+    [o.skipped.length, "skipped", "skipped", ""],
+    [o.failed.length, "failed", "failed", "bad"],
+  ].filter(([n]) => n);
+  let html = tiles.length
+    ? `<div class="tiles">${tiles.map(([n, one, many, cls]) => `<div class="tile ${cls}"><div class="n">${n}</div><div class="l">${n === 1 ? one : many}</div></div>`).join("")}</div>`
+    : `<div class="hint">${running ? "Nothing has changed yet." : "Nothing changed."}</div>`;
+
+  if (o.notes.length) html += `<div class="sec"><h3>New notes</h3>${noteRows(o.notes)}</div>`;
+  if (o.upgraded.length) html += `<div class="sec"><h3>Upgraded notes</h3>${noteRows(o.upgraded)}</div>`;
+  if (nTodos) html += `<div class="sec"><h3>New to-dos</h3><div class="todo">${todos.map(([a, names]) =>
+    `<div class="a">${esc(ACTIONS[a] || a)}</div><div>${names.slice(0, 12).map(n => `<span class="chip">${esc(n)}</span>`).join("")}${names.length > 12 ? `<span class="sub">and ${names.length - 12} more</span>` : ""}</div>`).join("")}</div></div>`;
+  if (o.skipped.length) html += `<div class="sec"><h3>Skipped</h3><div class="list">${o.skipped.map(p =>
+    `<div class="row"><div class="main"><div class="t">${esc(p.id)}</div><div class="m">${esc(p.reason)}</div></div>
+     <div class="side"><a href="${esc(p.url)}" target="_blank" rel="noopener">source</a></div></div>`).join("")}</div></div>`;
+  if (o.failed.length) html += `<div class="sec"><h3>Failed</h3><div class="list">${o.failed.map(p =>
+    `<div class="row"><div class="main"><div class="t">${esc(p.id)} <span class="sub">after ${esc(p.stage)}</span></div><div class="m">${esc(p.error)}</div></div>
+     <div class="side"><a href="${esc(p.url)}" target="_blank" rel="noopener">source</a></div></div>`).join("")}</div></div>`;
+  if (o.topics.length) html += `<div class="sec"><h3>Proposed topics</h3><div>Claude proposed ${o.topics.map(t => `<span class="chip">${esc(t)}</span>`).join("")}
+    <a href="#" data-tab="topics">Approve or reject</a></div></div>`;
+  if (o.usage) {
+    const u = o.usage, b = u.before;
+    html += `<div class="hint">Claude usage: 5-hour ${b ? `${percent(b.five_hour.utilization)} → ` : ""}<b>${percent(u.after.five_hour.utilization)}</b>,
+      weekly ${b ? `${percent(b.seven_day.utilization)} → ` : ""}<b>${percent(u.after.seven_day.utilization)}</b></div>`;
+  }
+
+  // what's left for the next run
+  const ready = c.transcribed || 0, queued = (c.ingested || 0) + (c.downloaded || 0);
+  if (!running && ready) html += `<div class="next"><span><b>${count(ready, "post")}</b> ${ready === 1 ? "is" : "are"} ready for Claude.</span><button class="btn primary" data-kind="notes">Write notes</button></div>`;
+  else if (!running && queued) html += `<div class="next"><span><b>${count(queued, "saved post")}</b> ${queued === 1 ? "isn't" : "aren't"} fetched yet.</span><button class="btn primary" data-kind="both">Fetch and write notes</button></div>`;
+  return html;
+}
+
+function rowsFor(k) {
+  const L = S.lists;
+  const src = u => `<a href="${esc(u)}" target="_blank" rel="noopener">source</a>`;
+  switch (k) {
+    case "notes": return L.notes.map(n => {
+      const old = n.family === "old format";
+      const pills = `<span class="pill ${old ? "muted" : ""}">${esc(n.family)}${n.context ? ` · ${esc(n.context)}` : ""}</span>`
+        + (n.items ? `<span class="pill">${n.items} to do</span>` : "");
+      return `<div class="row click" data-note="${esc(n.id)}"><div class="main"><div class="t">${esc(n.title)}${n.family ? pills : ""}</div></div>
+       <div class="side">${day(n.saved_at)} · ${src(n.url)}</div></div>`;
+    });
+    case "topics": return L.topics.map(t =>
+      `<div class="row"><div class="main"><div class="t">${esc(t.topic)}</div><div class="m">Proposed by Claude on ${t.notes} note${t.notes === 1 ? "" : "s"}</div></div>
+       <div class="acts"><button class="btn" data-topic="${esc(t.topic)}" data-act="approve">Approve</button><button class="btn" data-topic="${esc(t.topic)}" data-act="reject">Reject</button></div></div>`);
+    case "ready": return L.ready.map(p =>
+      `<div class="row"><div class="main"><div class="t">${esc(p.id)}</div><div class="m">${esc(p.caption) || "(no caption)"}</div></div>
+       <div class="side">${day(p.saved_at)} · ${src(p.url)}</div></div>`);
+    case "queued": return L.queued.map(p =>
+      `<div class="row"><div class="main"><div class="t">${esc(p.id)}</div><div class="m">${p.stage === "downloaded" ? "Downloaded, not transcribed yet" : "Not downloaded yet"}</div></div>
+       <div class="side">${day(p.saved_at)} · ${src(p.url)}</div></div>`);
+    case "failed": return L.failed.map(p =>
+      `<div class="row"><div class="main"><div class="t">${esc(p.id)} <span class="sub">after ${esc(p.stage)}, ${p.attempts} attempt${p.attempts === 1 ? "" : "s"}${p.gave_up ? ", gave up" : ""}</span></div>
+       <div class="m">${esc(p.error)}</div></div><div class="side">${src(p.url)}</div></div>`);
+    case "skipped": return L.skipped.map(p =>
+      `<div class="row"><div class="main"><div class="t">${esc(p.id)}</div><div class="m">${esc(p.reason)}</div></div>
+       <div class="side">${day(p.saved_at)} · ${src(p.url)}</div></div>`);
+    case "other": return L.other.map(o =>
+      `<div class="row"><div class="main"><div class="t"><a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.url)}</a><span class="pill">${esc(o.source)}</span></div>
+       <div class="m">Waits in the inbox until there's a handler for ${esc(o.source)}</div></div><div class="side">${day(o.saved_at)}</div></div>`);
+    case "runs": return S.runs.map(r => {
+      const st = r.stopped ? "stopped" : r.code ? "failed" : r.ended ? "done" : "interrupted";
+      const n = r.counts || {};
+      const did = [[n.fetched, "fetched", "fetched"], [n.notes, "note", "notes"], [n.upgraded, "upgraded", "upgraded"],
+                   [n.items, "to-do", "to-dos"], [n.skipped, "skipped", "skipped"], [n.failed, "failed", "failed"]]
+        .filter(([x]) => x).map(([x, one, many]) => count(x, one, many)).join(", ");
+      return `<div class="row"><div class="main"><div class="t">${esc(r.label)}${r.limit ? ` <span class="sub">· ${r.limit} posts</span>` : ""}</div>
+        <div class="m">${st}${r.ended ? ` in ${dur(r.started, r.ended)}` : ""}${did ? ` · ${did}` : r.counts ? " · nothing changed" : ""}</div></div>
+        <div class="side">${ago(r.started)} · <a href="/api/log?name=${encodeURIComponent(r.log)}" target="_blank">log</a></div></div>`;
+    });
+  }
+}
+
+const EMPTY = {
+  notes: "No notes yet.", ready: "Nothing waiting for Claude.", queued: "Everything saved has been fetched.",
+  failed: "Nothing failed.", skipped: "Nothing skipped.", other: "No other links in the inbox.", runs: "No runs yet.",
+  topics: "No proposed topics. Claude picks from the vocabulary and proposes a topic only when nothing fits.",
+};
+
+function renderList() {
+  const rows = rowsFor(tab);
+  $("list").innerHTML = rows.length ? rows.join("") : `<div class="empty">${EMPTY[tab]}</div>`;
+}
+
+async function load() {
+  try {
+    const r = await fetch("/api/state");
+    S = await r.json();
+    render();
+  } catch (e) {
+    $("sub").textContent = "Can't reach the dashboard server. Is ui.py running?";
+  }
+  setTimeout(load, S?.job?.running ? 1500 : 8000);
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  $("error").textContent = r.ok ? "" : (data.error || "Something went wrong.");
+  return r.ok;
+}
+
+document.addEventListener("click", async e => {
+  const t = e.target.closest("[data-tab]");
+  if (t) {
+    e.preventDefault();
+    tab = t.dataset.tab; render();
+    if (t.tagName === "A") $("tabs").scrollIntoView({ behavior: "smooth" });
+    return;
+  }
+  const lb = e.target.closest(".logbox > summary");
+  if (lb) { logOpen = !lb.parentElement.open; return; }
+  const k = e.target.closest("[data-kind]");
+  if (k) {
+    const limit = parseInt($("limit").value, 10) || null;
+    if (await post("/api/run", { kind: k.dataset.kind, limit })) {
+      followLog = true; logOpen = null;
+      const r = await fetch("/api/state"); S = await r.json(); render();
+    }
+    return;
+  }
+  const tp = e.target.closest("[data-topic]");
+  if (tp) {
+    if (await post("/api/topics", { action: tp.dataset.act, topics: [tp.dataset.topic] })) {
+      const r = await fetch("/api/state"); S = await r.json(); render();
+    }
+    return;
+  }
+  const n = e.target.closest("[data-note]");
+  if (n && !e.target.closest("a")) {
+    openNote = n.dataset.note;
+    const r = await fetch(`/api/note?id=${encodeURIComponent(openNote)}`);
+    const data = await r.json();
+    $("dlg-title").textContent = data.name || "Note";
+    $("dlg-body").textContent = data.text || data.error;
+    dlg.showModal();
+  }
+});
+$("dlg-reveal").onclick = () => post("/api/reveal", { id: openNote });
+
+load();
+</script>
+</body>
+</html>
