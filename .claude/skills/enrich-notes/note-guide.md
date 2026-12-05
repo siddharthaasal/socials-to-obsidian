@@ -25,10 +25,16 @@ It needs exactly these fields:
 {
   "useful": true,
   "reason": "",
-  "title": "Beyond Good and Evil - where your morality comes from",
-  "type": "philosophy",
-  "tags": ["morality", "nietzsche"],
-  "links": ["Friedrich Nietzsche", "Beyond Good and Evil"],
+  "title": "Iranian cinema watchlist - 19 films by Kiarostami, Farhadi, Panahi",
+  "family": "queue",
+  "context": "",
+  "topics": ["world-cinema", "drama"],
+  "new_topics": [],
+  "links": ["Abbas Kiarostami", "Asghar Farhadi"],
+  "items": [
+    {"action": "watch", "kind": "film", "name": "Close-Up", "by": "Abbas Kiarostami",
+     "why": "A real impostor case, re-enacted by the people involved", "where": "", "city": ""}
+  ],
   "content": "Markdown body of the note"
 }
 ```
@@ -52,18 +58,72 @@ It needs exactly these fields:
 Set `useful` to false when there is nothing worth keeping: pure memes and jokes,
 aesthetic or vibe posts, music with no information, ads with nothing concrete, posts
 too blurry or empty to read. Then give a one-line `reason`, and leave the other fields
-empty (empty strings and lists, type `"other"`). A single sharp idea, quote, or
-recommendation counts as useful. When `useful` is true, `reason` is `""`.
+empty (empty strings and lists). A single sharp idea, quote, or recommendation counts
+as useful. When `useful` is true, `reason` is `""`.
 
-### Other fields
+### `title` and `links`
 
 - `title`: specific and descriptive, at most 80 characters, no emojis, no trailing
   period. It names what the note gives you, e.g. "Dal makhani without cream".
-- `type`: the closest of: recipe, food-and-places, travel, books, film-and-tv, music,
-  philosophy, psychology, self-improvement, productivity, career, money, tech, science,
-  history, health, fitness, relationships, design-and-art, language-and-writing,
-  shopping, home-and-diy, other.
-- `tags`: 2 to 6 lowercase, hyphenated topic tags that add to `type` and don't repeat it.
-- `links`: up to 8 proper names worth their own page in a vault: books, authors,
-  people, places, restaurants, products, named concepts. Use their canonical full
-  names ("Friedrich Nietzsche", not "Nietzsche"). Never the post's creator.
+- `links`: up to 8 proper names worth their own page in a vault: authors, people,
+  places (cities, regions, neighbourhoods), restaurants, brands, named concepts. Use
+  their canonical full names ("Friedrich Nietzsche", not "Nietzsche"). Never the post's
+  creator. Films, books and other things to get through go in `items`, not here.
+
+## Sorting the note
+
+These fields decide where the note shows up: on a list to get through, in a toolkit
+for a situation, or among ideas.
+
+### `family`: what the person would do with it
+
+- `queue`: the point of the note is things to get through once and tick off: films,
+  series, books, essays, albums, places to visit, products to buy, tools or apps to
+  try. "19 Iranian films", "Kalga and Pulga for a workation", "gh-ascii".
+- `toolkit`: something to use again and again, pulled up when doing the thing:
+  workouts, recipes, photo-editing steps, shot lists, prompts, routines, checklists,
+  resources to dip into. "Scapular stability drills", "Teal-and-orange grade in
+  Snapseed".
+- `idea`: something to know or think about, with nothing to do: concepts, quotes,
+  facts, arguments, reflections, trivia. "Dolce far niente", "the Shutter Island theory".
+
+Judge by the content, not the subject: a fan theory about a film is an `idea`, and a
+list of three talks to watch is a `queue`. The test for `queue` is whether the person
+would tick it off. A routine to adopt is `toolkit`, a tool to try once is `queue`.
+
+### `context`: where a toolkit note gets used
+
+Only for `toolkit` notes, `""` otherwise. Pick the closest of: workout, kitchen,
+camera, editing, design, coding, work, journaling, routine, money, home, style,
+grooming, travel, social. `camera` is shooting photos and video, `editing` is editing
+them, `work` is focus, productivity and career, `routine` is daily and weekly routines
+and habits to adopt, `style` is clothes and outfits, `grooming` is hair, skin and
+fragrance, `social` is gifts, conversations and relationships.
+
+### `topics` and `new_topics`
+
+1 to 4 topics for what the note is about, from `topics.md` next to this guide. Pick
+the most specific ones that fit, not every one that touches the note. Only when
+nothing in the list fits, add a new topic: lowercase and hyphenated, the way the list
+writes them, in both `topics` and `new_topics`. Never put a place, a format
+("reading-list", "watchlist") or the family in topics.
+
+### `items`: the things to get through
+
+One entry per thing the post recommends getting through: each film in a film list,
+each book, each place, each product. Usually only `queue` notes have items, but a
+toolkit or idea note that recommends a specific book or film can have one too. Things
+the post only mentions in passing are not items. A `queue` note always has at least
+one item. Each item has exactly these fields, all strings:
+
+- `action`: one of watch, read, listen, visit, buy, try.
+- `kind`: one word for what it is: film, series, documentary, video, book, essay,
+  newsletter, album, song, podcast, cafe, restaurant, place, trek, product, tool, app,
+  course, experience.
+- `name`: its own name, as you'd search for it ("Close-Up", "The Theoretical
+  Minimum", "Kulcha Culture"). Not a description.
+- `by`: author, director, artist or brand, if known; else `""`.
+- `why`: one line on why it's worth it, from the post. Never empty.
+- `where`: where to get or find it if the post says (a platform, an address, a
+  website); else `""`.
+- `city`: for places, the city or region ("Bangalore", "Himachal Pradesh"); else `""`.
